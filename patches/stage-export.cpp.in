@@ -1,0 +1,912 @@
+// Stage exporter for the MaterialX Playground: builds a USD stage from JS
+// meshes, materials, cameras and lights, referencing .mtlx files or flattened
+// into native UsdShade networks, and returns the written files as bytes.
+
+#include "webviewCommon.h"
+
+#include "pxr/base/tf/diagnosticMgr.h"
+#include "pxr/base/tf/errorMark.h"
+#include "pxr/usd/sdf/attributeSpec.h"
+#include "pxr/usd/sdf/reference.h"
+#include "pxr/usd/usdGeom/camera.h"
+#include "pxr/usd/usdGeom/pointBased.h"
+#include "pxr/usd/usdGeom/scope.h"
+#include "pxr/usd/usdGeom/xform.h"
+#include "pxr/usd/usdGeom/xformable.h"
+#include "pxr/usd/usdLux/distantLight.h"
+#include "pxr/usd/usdLux/lightAPI.h"
+#include "pxr/usd/usdLux/shapingAPI.h"
+#include "pxr/usd/usdLux/sphereLight.h"
+#include "pxr/usd/usdUtils/usdzPackage.h"
+
+#include <cstdio>
+#include <fstream>
+#include <iterator>
+
+namespace usdwebview {
+
+namespace {
+
+constexpr size_t kMaxWarnings = 200;
+
+// Collects TF warnings issued while an export runs; errors go to a TfErrorMark.
+class _ExportDiagnostics : public TfDiagnosticMgr::Delegate
+{
+public:
+    explicit _ExportDiagnostics(std::vector<std::string>* warnings)
+        : _warnings(warnings)
+    {
+        TfDiagnosticMgr::GetInstance().AddDelegate(this);
+    }
+    ~_ExportDiagnostics() override
+    {
+        TfDiagnosticMgr::GetInstance().RemoveDelegate(this);
+    }
+    void IssueStatus(TfStatus const&) override {}
+    void IssueWarning(TfWarning const& warning) override
+    {
+        if (_warnings->size() < kMaxWarnings) {
+            _warnings->push_back(warning.GetCommentary());
+        }
+    }
+    void IssueError(TfError const& err) override
+    {
+        if (_warnings->size() < kMaxWarnings) {
+            _warnings->push_back("error: " + err.GetCommentary());
+        }
+    }
+    void IssueFatalError(TfCallContext const&, std::string const&) override {}
+
+private:
+    std::vector<std::string>* _warnings;
+};
+
+// Do not rely on C++ exception catching in this module: a throw can abort
+// it. Failures are reported through this status instead.
+struct _Status
+{
+    std::string error;
+    bool Fail(const std::string& message)
+    {
+        if (error.empty()) {
+            error = message;
+        }
+        return false;
+    }
+};
+
+bool
+_Has(const emscripten::val& obj, const char* key)
+{
+    if (obj.isUndefined() || obj.isNull()) {
+        return false;
+    }
+    const emscripten::val v = obj[key];
+    return !v.isUndefined() && !v.isNull();
+}
+
+bool
+_IsType(const emscripten::val& v, const char* type)
+{
+    return v.typeOf().as<std::string>() == type;
+}
+
+std::string
+_String(const emscripten::val& obj, const char* key, const std::string& fallback)
+{
+    if (!_Has(obj, key)) {
+        return fallback;
+    }
+    const emscripten::val v = obj[key];
+    return _IsType(v, "string") ? v.as<std::string>() : fallback;
+}
+
+bool
+_Bool(const emscripten::val& obj, const char* key, bool fallback)
+{
+    if (!_Has(obj, key)) {
+        return fallback;
+    }
+    const emscripten::val v = obj[key];
+    return _IsType(v, "boolean") ? v.as<bool>() : fallback;
+}
+
+// True when key holds a finite number; absent keys leave *out untouched.
+bool
+_Number(const emscripten::val& obj, const char* key, double* out)
+{
+    if (!_Has(obj, key) || !_IsType(obj[key], "number")) {
+        return false;
+    }
+    const double v = obj[key].as<double>();
+    if (!std::isfinite(v)) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+size_t
+_Length(const emscripten::val& v)
+{
+    if (v.isUndefined() || v.isNull() || !_IsType(v["length"], "number")) {
+        return 0;
+    }
+    const double n = v["length"].as<double>();
+    return n > 0 ? static_cast<size_t>(n) : 0;
+}
+
+bool
+_IsArrayLike(const emscripten::val& v)
+{
+    return !v.isUndefined() && !v.isNull() && _IsType(v["length"], "number");
+}
+
+template <typename T>
+std::vector<T>
+_Numbers(const emscripten::val& v)
+{
+    if (!_IsArrayLike(v) || _Length(v) == 0) {
+        return {};
+    }
+    return emscripten::convertJSArrayToNumberVector<T>(v);
+}
+
+bool
+_PrimPath(const std::string& text, const std::string& what, SdfPath* out, _Status* st)
+{
+    if (!SdfPath::IsValidPathString(text)) {
+        return st->Fail(what + " is not a valid prim path: '" + text + "'");
+    }
+    const SdfPath path(text);
+    if (!path.IsAbsolutePath() || !path.IsPrimPath()) {
+        return st->Fail(what + " must be an absolute prim path: '" + text + "'");
+    }
+    *out = path;
+    return true;
+}
+
+// Mirrors usdMtlx's _MakeName: the first namespace colon becomes "__".
+std::string
+_UsdMtlxName(const std::string& name)
+{
+    std::string result = name;
+    const size_t colon = result.find(':');
+    if (colon != std::string::npos) {
+        result.replace(colon, 1, "__");
+    }
+    return result;
+}
+
+bool
+_ReadFileBytes(const std::string& path, std::vector<unsigned char>* bytes)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return false;
+    }
+    bytes->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return true;
+}
+
+bool
+_EnsureAncestors(const UsdStageRefPtr& stage, const SdfPath& path, bool asScope, _Status* st)
+{
+    SdfPathVector ancestors;
+    for (SdfPath p = path.GetParentPath(); p.IsPrimPath(); p = p.GetParentPath()) {
+        ancestors.push_back(p);
+    }
+    for (auto it = ancestors.rbegin(); it != ancestors.rend(); ++it) {
+        if (stage->GetPrimAtPath(*it)) {
+            continue;
+        }
+        const bool ok = asScope
+            ? static_cast<bool>(UsdGeomScope::Define(stage, *it))
+            : static_cast<bool>(UsdGeomXform::Define(stage, *it));
+        if (!ok) {
+            return st->Fail("could not define parent prim " + it->GetString());
+        }
+    }
+    return true;
+}
+
+TfToken
+_Interpolation(const std::string& name)
+{
+    if (name == "vertex") return UsdGeomTokens->vertex;
+    if (name == "faceVarying") return UsdGeomTokens->faceVarying;
+    if (name == "uniform") return UsdGeomTokens->uniform;
+    if (name == "constant") return UsdGeomTokens->constant;
+    return TfToken();
+}
+
+template <typename Vec, int N>
+VtArray<Vec>
+_PackVectors(const std::vector<float>& data)
+{
+    VtArray<Vec> out(data.size() / N);
+    for (size_t i = 0; i < out.size(); ++i) {
+        for (int c = 0; c < N; ++c) {
+            out[i][c] = data[i * N + c];
+        }
+    }
+    return out;
+}
+
+// three.js stores column-major column vectors; read in order that is
+// exactly GfMatrix4d's row-major row-vector layout.
+bool
+_Matrix(const emscripten::val& obj, const std::string& where, GfMatrix4d* out, _Status* st)
+{
+    const std::vector<double> e = _Numbers<double>(obj["matrix"]);
+    if (e.size() != 16) {
+        return st->Fail(where + ": matrix must have 16 numbers");
+    }
+    out->Set(e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7],
+             e[8], e[9], e[10], e[11], e[12], e[13], e[14], e[15]);
+    return true;
+}
+
+void
+_WritePrimvar(
+    const UsdGeomMesh& mesh,
+    const emscripten::val& pv,
+    size_t numPoints,
+    size_t numCorners,
+    size_t numFaces,
+    std::vector<std::string>* warnings)
+{
+    const std::string name = _String(pv, "name", "");
+    const std::string where = mesh.GetPath().GetString() + " primvar '" + name + "'";
+    const int itemSize = _Has(pv, "itemSize") && _IsType(pv["itemSize"], "number")
+        ? pv["itemSize"].as<int>() : 0;
+    const TfToken interp = _Interpolation(_String(pv, "interpolation", ""));
+    if (name.empty() || !TfIsValidIdentifier(name)) {
+        warnings->push_back(where + ": invalid name, skipped");
+        return;
+    }
+    if (itemSize < 1 || itemSize > 4 || interp.IsEmpty()) {
+        warnings->push_back(where + ": invalid itemSize or interpolation, skipped");
+        return;
+    }
+    const std::vector<float> data = _Numbers<float>(pv["data"]);
+    size_t expected = 1;
+    if (interp == UsdGeomTokens->vertex) expected = numPoints;
+    else if (interp == UsdGeomTokens->faceVarying) expected = numCorners;
+    else if (interp == UsdGeomTokens->uniform) expected = numFaces;
+    if (data.size() != expected * static_cast<size_t>(itemSize)) {
+        warnings->push_back(where + ": data length does not match interpolation, skipped");
+        return;
+    }
+
+    UsdGeomPrimvarsAPI api(mesh.GetPrim());
+    if (name == "color" && itemSize == 3) {
+        mesh.CreateDisplayColorPrimvar(interp).Set(_PackVectors<GfVec3f, 3>(data));
+        return;
+    }
+    switch (itemSize) {
+    case 1:
+        api.CreatePrimvar(TfToken(name), SdfValueTypeNames->FloatArray, interp)
+            .Set(VtFloatArray(data.begin(), data.end()));
+        break;
+    case 2:
+        api.CreatePrimvar(TfToken(name), SdfValueTypeNames->Float2Array, interp)
+            .Set(_PackVectors<GfVec2f, 2>(data));
+        break;
+    case 3:
+        api.CreatePrimvar(TfToken(name), SdfValueTypeNames->Float3Array, interp)
+            .Set(_PackVectors<GfVec3f, 3>(data));
+        break;
+    default:
+        api.CreatePrimvar(TfToken(name), SdfValueTypeNames->Float4Array, interp)
+            .Set(_PackVectors<GfVec4f, 4>(data));
+        break;
+    }
+}
+
+bool
+_Bind(const UsdStageRefPtr& stage, const UsdPrim& prim, const std::string& materialPath,
+      std::vector<std::string>* warnings, _Status* st)
+{
+    SdfPath mp;
+    if (!_PrimPath(materialPath, prim.GetPath().GetString() + " materialPath", &mp, st)) {
+        return false;
+    }
+    UsdShadeMaterial material(stage->GetPrimAtPath(mp));
+    if (!material) {
+        warnings->push_back(prim.GetPath().GetString() + ": material " +
+                            materialPath + " is not exported, binding skipped");
+        return true;
+    }
+    UsdShadeMaterialBindingAPI::Apply(prim).Bind(material);
+    return true;
+}
+
+bool
+_WriteMesh(
+    const UsdStageRefPtr& stage,
+    const emscripten::val& m,
+    std::vector<std::string>* warnings,
+    _Status* st)
+{
+    SdfPath path;
+    if (!_PrimPath(_String(m, "primPath", ""), "mesh primPath", &path, st)) {
+        return false;
+    }
+    const std::string where = path.GetString();
+    if (stage->GetPrimAtPath(path)) {
+        return st->Fail("duplicate prim path " + where);
+    }
+    const std::vector<float> points = _Numbers<float>(m["points"]);
+    const std::vector<uint32_t> indices = _Numbers<uint32_t>(m["indices"]);
+    if (points.empty() || points.size() % 3 != 0) {
+        return st->Fail(where + ": points must be a non-empty xyz array");
+    }
+    if (indices.empty() || indices.size() % 3 != 0) {
+        return st->Fail(where + ": indices must be a non-empty triangle list");
+    }
+    const size_t numPoints = points.size() / 3;
+    const size_t numFaces = indices.size() / 3;
+    VtIntArray faceIndices(indices.size());
+    for (size_t i = 0; i < indices.size(); ++i) {
+        if (indices[i] >= numPoints) {
+            return st->Fail(where + ": index out of range");
+        }
+        faceIndices[i] = static_cast<int>(indices[i]);
+    }
+    GfMatrix4d matrix;
+    if (!_Matrix(m, where, &matrix, st)) {
+        return false;
+    }
+    if (!_EnsureAncestors(stage, path, false, st)) {
+        return false;
+    }
+    UsdGeomMesh mesh = UsdGeomMesh::Define(stage, path);
+    if (!mesh) {
+        return st->Fail("could not define mesh " + where);
+    }
+
+    const VtVec3fArray pts = _PackVectors<GfVec3f, 3>(points);
+    mesh.CreatePointsAttr().Set(pts);
+    mesh.CreateFaceVertexIndicesAttr().Set(faceIndices);
+    mesh.CreateFaceVertexCountsAttr().Set(VtIntArray(numFaces, 3));
+    mesh.CreateSubdivisionSchemeAttr().Set(UsdGeomTokens->none);
+    VtVec3fArray extent;
+    if (UsdGeomPointBased::ComputeExtent(pts, &extent)) {
+        mesh.CreateExtentAttr().Set(extent);
+    }
+    UsdGeomXformable(mesh.GetPrim()).MakeMatrixXform().Set(matrix);
+
+    if (_Has(m, "normals")) {
+        const std::vector<float> normals = _Numbers<float>(m["normals"]);
+        if (normals.size() == points.size()) {
+            mesh.CreateNormalsAttr().Set(_PackVectors<GfVec3f, 3>(normals));
+            mesh.SetNormalsInterpolation(UsdGeomTokens->vertex);
+        } else {
+            warnings->push_back(where + ": normals length mismatch, skipped");
+        }
+    }
+    if (_Has(m, "uvs")) {
+        const std::vector<float> uvs = _Numbers<float>(m["uvs"]);
+        if (uvs.size() == numPoints * 2) {
+            UsdGeomPrimvarsAPI(mesh.GetPrim())
+                .CreatePrimvar(TfToken("st"), SdfValueTypeNames->TexCoord2fArray,
+                               UsdGeomTokens->vertex)
+                .Set(_PackVectors<GfVec2f, 2>(uvs));
+        } else {
+            warnings->push_back(where + ": uvs length mismatch, skipped");
+        }
+    }
+    if (_Has(m, "primvars")) {
+        const emscripten::val pvs = m["primvars"];
+        for (size_t i = 0, n = _Length(pvs); i < n; ++i) {
+            _WritePrimvar(mesh, pvs[i], numPoints, indices.size(), numFaces, warnings);
+        }
+    }
+    if (_Has(m, "doubleSided")) {
+        mesh.CreateDoubleSidedAttr().Set(_Bool(m, "doubleSided", false));
+    }
+    const std::string orientation = _String(m, "orientation", "");
+    if (orientation == "rightHanded" || orientation == "leftHanded") {
+        mesh.CreateOrientationAttr().Set(TfToken(orientation));
+    }
+
+    const std::string materialPath = _String(m, "materialPath", "");
+    if (!materialPath.empty() && !_Bind(stage, mesh.GetPrim(), materialPath, warnings, st)) {
+        return false;
+    }
+    if (!_Has(m, "subsets")) {
+        return true;
+    }
+    const emscripten::val subsets = m["subsets"];
+    UsdShadeMaterialBindingAPI meshBinding = UsdShadeMaterialBindingAPI::Apply(mesh.GetPrim());
+    for (size_t i = 0, n = _Length(subsets); i < n; ++i) {
+        const emscripten::val s = subsets[i];
+        const std::string name = _String(s, "name", "");
+        if (!TfIsValidIdentifier(name)) {
+            warnings->push_back(where + ": invalid subset name '" + name + "', skipped");
+            continue;
+        }
+        const std::vector<uint32_t> faces = _Numbers<uint32_t>(s["faceIndices"]);
+        VtIntArray subsetFaces(faces.size());
+        bool inRange = true;
+        for (size_t f = 0; f < faces.size(); ++f) {
+            inRange = inRange && faces[f] < numFaces;
+            subsetFaces[f] = static_cast<int>(faces[f]);
+        }
+        if (!inRange) {
+            warnings->push_back(where + ": subset '" + name + "' has out of range faces, skipped");
+            continue;
+        }
+        UsdGeomSubset subset = meshBinding.CreateMaterialBindSubset(
+            TfToken(name), subsetFaces, UsdGeomTokens->face);
+        if (!subset) {
+            return st->Fail(where + ": could not create subset " + name);
+        }
+        const std::string subsetMaterial = _String(s, "materialPath", "");
+        if (!subsetMaterial.empty() &&
+            !_Bind(stage, subset.GetPrim(), subsetMaterial, warnings, st)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool
+_WriteMaterial(
+    const UsdStageRefPtr& stage,
+    const std::string& workDir,
+    const emscripten::val& mat,
+    SdfPath* outPath,
+    _Status* st)
+{
+    SdfPath path;
+    if (!_PrimPath(_String(mat, "primPath", ""), "material primPath", &path, st)) {
+        return false;
+    }
+    const std::string where = path.GetString();
+    if (stage->GetPrimAtPath(path)) {
+        return st->Fail("duplicate prim path " + where);
+    }
+    const std::string asset = _String(mat, "mtlxAsset", "");
+    const std::string mtlxName = _String(mat, "mtlxMaterialName", "");
+    if (asset.empty() || mtlxName.empty()) {
+        return st->Fail(where + ": mtlxAsset and mtlxMaterialName are required");
+    }
+    const std::string usdName = _UsdMtlxName(mtlxName);
+    if (!TfIsValidIdentifier(usdName)) {
+        return st->Fail(where + ": invalid mtlxMaterialName '" + mtlxName + "'");
+    }
+    // A malformed or missing document makes MaterialX throw inside usdMtlx,
+    // which aborts this runtime, so cheap sanity checks run first.
+    const std::string file = TfIsRelativePath(asset)
+        ? TfNormPath(workDir + "/" + asset) : TfNormPath(asset);
+    std::vector<unsigned char> bytes;
+    if (!TfIsFile(file) || !_ReadFileBytes(file, &bytes)) {
+        return st->Fail(where + ": " + asset + " does not exist in workDir");
+    }
+    const std::string text(bytes.begin(), bytes.end());
+    if (text.find("<materialx") == std::string::npos ||
+        text.find("name=\"" + mtlxName + "\"") == std::string::npos) {
+        return st->Fail(where + ": " + asset +
+                        " is not a MaterialX document containing " + mtlxName);
+    }
+    if (!_EnsureAncestors(stage, path, true, st)) {
+        return false;
+    }
+    UsdShadeMaterial material = UsdShadeMaterial::Define(stage, path);
+    if (!material) {
+        return st->Fail("could not define material " + where);
+    }
+    // usdMtlx translates every <surfacematerial> to /MaterialX/Materials/<name>.
+    // The target prim is mandatory: an untargeted .mtlx reference aborts.
+    const SdfPath target = SdfPath("/MaterialX/Materials").AppendChild(TfToken(usdName));
+    material.GetPrim().GetReferences().AddReference(
+        SdfReference(asset, target), UsdListPositionFrontOfPrependList);
+    *outPath = path;
+    return true;
+}
+
+// Writes a float attribute when key holds a number; values are already in USD units.
+void
+_SetFloat(const UsdAttribute& attr, const emscripten::val& obj, const char* key)
+{
+    double v = 0.0;
+    if (_Number(obj, key, &v)) {
+        attr.Set(static_cast<float>(v));
+    }
+}
+
+bool
+_WriteCamera(const UsdStageRefPtr& stage, const emscripten::val& c,
+             std::vector<std::string>* warnings, _Status* st)
+{
+    SdfPath path;
+    if (!_PrimPath(_String(c, "primPath", ""), "camera primPath", &path, st)) {
+        return false;
+    }
+    const std::string where = path.GetString();
+    if (stage->GetPrimAtPath(path)) {
+        return st->Fail("duplicate prim path " + where);
+    }
+    GfMatrix4d matrix;
+    if (!_Matrix(c, where, &matrix, st)) {
+        return false;
+    }
+    const std::string projection = _String(c, "projection", "perspective");
+    if (projection != "perspective" && projection != "orthographic") {
+        return st->Fail(where + ": projection must be 'perspective' or 'orthographic'");
+    }
+    if (!_EnsureAncestors(stage, path, false, st)) {
+        return false;
+    }
+    UsdGeomCamera camera = UsdGeomCamera::Define(stage, path);
+    if (!camera) {
+        return st->Fail("could not define camera " + where);
+    }
+    // three.js and USD cameras both look down -Z with +Y up.
+    UsdGeomXformable(camera.GetPrim()).MakeMatrixXform().Set(matrix);
+    camera.CreateProjectionAttr().Set(TfToken(projection));
+    _SetFloat(camera.CreateFocalLengthAttr(), c, "focalLength");
+    _SetFloat(camera.CreateHorizontalApertureAttr(), c, "horizontalAperture");
+    _SetFloat(camera.CreateVerticalApertureAttr(), c, "verticalAperture");
+    _SetFloat(camera.CreateHorizontalApertureOffsetAttr(), c, "horizontalApertureOffset");
+    _SetFloat(camera.CreateVerticalApertureOffsetAttr(), c, "verticalApertureOffset");
+    _SetFloat(camera.CreateFocusDistanceAttr(), c, "focusDistance");
+    if (_Has(c, "clippingRange")) {
+        const std::vector<float> range = _Numbers<float>(c["clippingRange"]);
+        if (range.size() == 2) {
+            camera.CreateClippingRangeAttr().Set(GfVec2f(range[0], range[1]));
+        } else {
+            warnings->push_back(where + ": clippingRange must have 2 numbers, skipped");
+        }
+    }
+    return true;
+}
+
+bool
+_WriteLight(const UsdStageRefPtr& stage, const emscripten::val& l,
+            std::vector<std::string>* warnings, _Status* st)
+{
+    SdfPath path;
+    if (!_PrimPath(_String(l, "primPath", ""), "light primPath", &path, st)) {
+        return false;
+    }
+    const std::string where = path.GetString();
+    if (stage->GetPrimAtPath(path)) {
+        return st->Fail("duplicate prim path " + where);
+    }
+    GfMatrix4d matrix;
+    if (!_Matrix(l, where, &matrix, st)) {
+        return false;
+    }
+    const std::string type = _String(l, "type", "");
+    if (type != "distant" && type != "sphere") {
+        return st->Fail(where + ": light type must be 'distant' or 'sphere'");
+    }
+    if (!_EnsureAncestors(stage, path, false, st)) {
+        return false;
+    }
+    UsdPrim prim;
+    if (type == "distant") {
+        UsdLuxDistantLight light = UsdLuxDistantLight::Define(stage, path);
+        if (light) {
+            _SetFloat(light.CreateAngleAttr(), l, "angle");
+            prim = light.GetPrim();
+        }
+    } else {
+        UsdLuxSphereLight light = UsdLuxSphereLight::Define(stage, path);
+        if (light) {
+            _SetFloat(light.CreateRadiusAttr(), l, "radius");
+            if (_Has(l, "treatAsPoint")) {
+                light.CreateTreatAsPointAttr().Set(_Bool(l, "treatAsPoint", false));
+            }
+            prim = light.GetPrim();
+        }
+    }
+    if (!prim) {
+        return st->Fail("could not define light " + where);
+    }
+    // Lights point down their local -Z, as three.js lights aimed by the matrix.
+    UsdGeomXformable(prim).MakeMatrixXform().Set(matrix);
+    UsdLuxLightAPI lux(prim);
+    if (_Has(l, "color")) {
+        const std::vector<float> color = _Numbers<float>(l["color"]);
+        if (color.size() == 3) {
+            lux.CreateColorAttr().Set(GfVec3f(color[0], color[1], color[2]));
+        } else {
+            warnings->push_back(where + ": color must have 3 numbers, skipped");
+        }
+    }
+    _SetFloat(lux.CreateIntensityAttr(), l, "intensity");
+    double exposure = 0.0;
+    _Number(l, "exposure", &exposure);
+    lux.CreateExposureAttr().Set(static_cast<float>(exposure));
+    if (_Has(l, "normalize")) {
+        lux.CreateNormalizeAttr().Set(_Bool(l, "normalize", false));
+    }
+    if (_Has(l, "shaping")) {
+        const emscripten::val shaping = l["shaping"];
+        UsdLuxShapingAPI api = UsdLuxShapingAPI::Apply(prim);
+        if (!api) {
+            return st->Fail(where + ": could not apply ShapingAPI");
+        }
+        _SetFloat(api.CreateShapingConeAngleAttr(), shaping, "coneAngle");
+        _SetFloat(api.CreateShapingConeSoftnessAttr(), shaping, "coneSoftness");
+    }
+    return true;
+}
+
+void
+_SetLayerMetadata(
+    const SdfLayerHandle& layer,
+    const TfToken& upAxis,
+    double metersPerUnit,
+    const std::string& defaultPrim)
+{
+    layer->SetDefaultPrim(TfToken(defaultPrim));
+    layer->SetDocumentation("Exported by MaterialX Playground");
+    layer->GetPseudoRoot()->SetInfo(UsdGeomTokens->upAxis, VtValue(upAxis));
+    layer->GetPseudoRoot()->SetInfo(UsdGeomTokens->metersPerUnit, VtValue(metersPerUnit));
+}
+
+// Flatten anchors asset paths to absolute MEMFS paths; rewrite those under
+// workDir as ./relative so the layer (and a usdz) stays portable.
+SdfAssetPath
+_Relativize(const SdfAssetPath& in, const std::string& prefix,
+            std::vector<std::string>* warnings)
+{
+    const std::string& p = in.GetAssetPath();
+    if (p.empty()) {
+        return in;
+    }
+    if (TfStringEndsWith(TfStringToLower(p), ".mtlx")) {
+        warnings->push_back("flattened layer still references " + p);
+    }
+    if (TfStringStartsWith(p, prefix)) {
+        return SdfAssetPath("./" + p.substr(prefix.size()));
+    }
+    if (!TfIsRelativePath(p)) {
+        warnings->push_back("asset path outside workDir kept as is: " + p);
+    }
+    return in;
+}
+
+void
+_RelativizeAssetPaths(
+    const SdfLayerHandle& layer,
+    const std::string& workDir,
+    std::vector<std::string>* warnings)
+{
+    const std::string prefix = TfNormPath(workDir) + "/";
+    SdfPathVector attrPaths;
+    layer->Traverse(SdfPath::AbsoluteRootPath(), [&](const SdfPath& p) {
+        if (p.IsPropertyPath()) {
+            attrPaths.push_back(p);
+        }
+    });
+    for (const SdfPath& p : attrPaths) {
+        SdfAttributeSpecHandle attr = layer->GetAttributeAtPath(p);
+        if (!attr || !attr->HasDefaultValue()) {
+            continue;
+        }
+        const VtValue value = attr->GetDefaultValue();
+        if (value.IsHolding<SdfAssetPath>()) {
+            attr->SetDefaultValue(VtValue(_Relativize(
+                value.UncheckedGet<SdfAssetPath>(), prefix, warnings)));
+        } else if (value.IsHolding<VtArray<SdfAssetPath>>()) {
+            VtArray<SdfAssetPath> arr = value.UncheckedGet<VtArray<SdfAssetPath>>();
+            for (SdfAssetPath& a : arr) {
+                a = _Relativize(a, prefix, warnings);
+            }
+            attr->SetDefaultValue(VtValue(arr));
+        }
+    }
+}
+
+struct _CreatedFiles
+{
+    std::vector<std::string> paths;
+    ~_CreatedFiles()
+    {
+        for (const std::string& p : paths) {
+            std::remove(p.c_str());
+        }
+    }
+};
+
+bool
+_ExportStageImpl(
+    const emscripten::val& spec,
+    std::vector<std::string>* warnings,
+    emscripten::val* files,
+    _Status* st)
+{
+    if (spec.isUndefined() || spec.isNull() || !_IsType(spec, "object")) {
+        return st->Fail("spec must be an object");
+    }
+    const std::string workDirRaw = _String(spec, "workDir", "");
+    if (workDirRaw.empty() || workDirRaw[0] != '/') {
+        return st->Fail("workDir must be an absolute MEMFS directory");
+    }
+    const std::string workDir = TfNormPath(workDirRaw);
+    if (!TfIsDir(workDir)) {
+        return st->Fail("workDir does not exist: " + workDir);
+    }
+    const std::string rootLayer = _String(spec, "rootLayer", "");
+    const bool isUsdc = rootLayer.size() > 5 && TfStringEndsWith(rootLayer, ".usdc");
+    const bool isUsda = rootLayer.size() > 5 && TfStringEndsWith(rootLayer, ".usda");
+    if ((!isUsda && !isUsdc) || rootLayer.find('/') != std::string::npos ||
+        rootLayer.find('\\') != std::string::npos) {
+        return st->Fail("rootLayer must be a .usda or .usdc file name");
+    }
+    const std::string mode = _String(spec, "materialMode", "");
+    if (mode != "reference" && mode != "networks") {
+        return st->Fail("materialMode must be 'reference' or 'networks'");
+    }
+    const std::string package = _String(spec, "package", "none");
+    if (package != "none" && package != "usdz") {
+        return st->Fail("package must be 'none' or 'usdz'");
+    }
+    if (package == "usdz" && mode != "networks") {
+        return st->Fail("package 'usdz' requires materialMode 'networks'");
+    }
+    const std::string upAxisText = _String(spec, "upAxis", "Y");
+    if (upAxisText != "Y" && upAxisText != "Z") {
+        return st->Fail("upAxis must be 'Y' or 'Z'");
+    }
+    const TfToken upAxis = upAxisText == "Y" ? UsdGeomTokens->y : UsdGeomTokens->z;
+    double metersPerUnit = 1.0;
+    if (_Has(spec, "metersPerUnit")) {
+        if (!_IsType(spec["metersPerUnit"], "number") ||
+            !(spec["metersPerUnit"].as<double>() > 0.0)) {
+            return st->Fail("metersPerUnit must be a positive number");
+        }
+        metersPerUnit = spec["metersPerUnit"].as<double>();
+    }
+    const std::string defaultPrim = _String(spec, "defaultPrim", "Root");
+    if (!TfIsValidIdentifier(defaultPrim)) {
+        return st->Fail("defaultPrim must be a valid prim name");
+    }
+
+    // An in-memory layer whose identifier sits in workDir, so relative
+    // references anchor there; it is never written itself.
+    static int exportCounter = 0;
+    const std::string sourceId = workDir + "/__playground_export_" +
+        std::to_string(++exportCounter) + ".usda";
+    SdfLayerRefPtr sourceLayer =
+        SdfLayer::New(SdfFileFormat::FindByExtension("usda"), sourceId);
+    if (!sourceLayer) {
+        return st->Fail("could not create the export layer");
+    }
+    // Layer metadata goes in before a stage listens to the layer: setting it
+    // through the open stage (SetDefaultPrim) throws during change handling.
+    _SetLayerMetadata(sourceLayer, upAxis, metersPerUnit, defaultPrim);
+    UsdStageRefPtr stage = UsdStage::Open(sourceLayer);
+    if (!stage) {
+        return st->Fail("could not create the export stage");
+    }
+    UsdGeomXform::Define(stage, SdfPath::AbsoluteRootPath().AppendChild(TfToken(defaultPrim)));
+
+    std::vector<SdfPath> materialPaths;
+    const emscripten::val materials = spec["materials"];
+    for (size_t i = 0, n = _Length(materials); i < n; ++i) {
+        SdfPath materialPath;
+        if (!_WriteMaterial(stage, workDir, materials[i], &materialPath, st)) {
+            return false;
+        }
+        materialPaths.push_back(materialPath);
+    }
+    const emscripten::val meshes = spec["meshes"];
+    for (size_t i = 0, n = _Length(meshes); i < n; ++i) {
+        if (!_WriteMesh(stage, meshes[i], warnings, st)) {
+            return false;
+        }
+    }
+    const emscripten::val cameras = spec["cameras"];
+    for (size_t i = 0, n = _Length(cameras); i < n; ++i) {
+        if (!_WriteCamera(stage, cameras[i], warnings, st)) {
+            return false;
+        }
+    }
+    const emscripten::val lights = spec["lights"];
+    for (size_t i = 0, n = _Length(lights); i < n; ++i) {
+        if (!_WriteLight(stage, lights[i], warnings, st)) {
+            return false;
+        }
+    }
+    for (const PcpErrorBasePtr& err : stage->GetCompositionErrors()) {
+        warnings->push_back("composition: " + err->ToString());
+    }
+    for (const SdfPath& path : materialPaths) {
+        const UsdPrim prim = stage->GetPrimAtPath(path);
+        if (!prim || prim.GetChildren().empty()) {
+            warnings->push_back(path.GetString() + ": MaterialX reference resolved no shaders");
+        }
+    }
+
+    _CreatedFiles created;
+    const std::string outPath = workDir + "/" + rootLayer;
+    std::string resultName = rootLayer;
+    std::string resultPath = outPath;
+    created.paths.push_back(outPath);
+    if (mode == "reference") {
+        if (!sourceLayer->Export(outPath)) {
+            return st->Fail("could not write " + rootLayer);
+        }
+    } else {
+        SdfLayerRefPtr flat = stage->Flatten(false);
+        if (!flat) {
+            return st->Fail("flattening the stage failed");
+        }
+        _SetLayerMetadata(flat, upAxis, metersPerUnit, defaultPrim);
+        _RelativizeAssetPaths(flat, workDir, warnings);
+        if (!flat->Export(outPath)) {
+            return st->Fail("could not write " + rootLayer);
+        }
+        if (package == "usdz") {
+            resultName = TfStringGetBeforeSuffix(rootLayer) + ".usdz";
+            resultPath = workDir + "/" + resultName;
+            created.paths.push_back(resultPath);
+            if (!UsdUtilsCreateNewUsdzPackage(SdfAssetPath(outPath), resultPath)) {
+                return st->Fail("usdz packaging failed");
+            }
+        }
+    }
+
+    std::vector<unsigned char> bytes;
+    if (!_ReadFileBytes(resultPath, &bytes) || bytes.empty()) {
+        return st->Fail("could not read back " + resultName);
+    }
+    emscripten::val file = emscripten::val::object();
+    file.set("path", resultName);
+    file.set("bytes", _BytesArray(bytes));
+    files->set(0, file);
+    return true;
+}
+
+} // namespace
+
+emscripten::val
+ExportStage(emscripten::val spec)
+{
+    std::vector<std::string> warnings;
+    _Status status;
+    emscripten::val files = emscripten::val::array();
+    {
+        _ExportDiagnostics diagnostics(&warnings);
+        TfErrorMark mark;
+        const bool ok = _ExportStageImpl(spec, &warnings, &files, &status);
+        if (!mark.IsClean()) {
+            std::string tfErrors;
+            for (auto it = mark.GetBegin(); it != mark.GetEnd(); ++it) {
+                tfErrors += (tfErrors.empty() ? "" : "; ") + it->GetCommentary();
+            }
+            mark.Clear();
+            // TF errors fail the export unless it already failed for a reason.
+            if (ok) {
+                status.Fail(tfErrors);
+            } else {
+                warnings.push_back(tfErrors);
+            }
+        }
+    }
+    if (warnings.size() > kMaxWarnings) {
+        warnings.resize(kMaxWarnings);
+    }
+    emscripten::val result = emscripten::val::object();
+    result.set("ok", status.error.empty());
+    if (!status.error.empty()) {
+        result.set("error", status.error);
+        files = emscripten::val::array();
+    }
+    emscripten::val w = emscripten::val::array();
+    for (size_t i = 0; i < warnings.size(); ++i) {
+        w.set(i, warnings[i]);
+    }
+    result.set("warnings", w);
+    result.set("files", files);
+    return result;
+}
+
+} // namespace usdwebview

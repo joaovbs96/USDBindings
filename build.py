@@ -527,6 +527,60 @@ def _emit_time_sampled_scene_transforms(source_root):
         text[:start] + replacement + text[start + len(old):], encoding="utf-8")
     say("patched stageApi.cpp to emit time-sampled camera and light transforms", "ok")
 
+def _add_stage_exporter(source_root):
+    """Add stageExport.cpp (ExportStage) to the bindings sources and registry.
+
+    The source is copied verbatim from patches/stage-export.cpp.in; the CMake
+    source list and EMBIND registration each get one anchored insertion."""
+    native = source_root / "native" / "usd-webview-bindings"
+    src = native / "src"
+    cmake_path = native / "CMakeLists.txt"
+    bindings_path = src / "bindings.cpp"
+    if not cmake_path.exists() or not bindings_path.exists():
+        raise SystemExit("expected native webview sources: is the submodule checked out?")
+
+    template = (PATCHES / "stage-export.cpp.in").read_text(encoding="utf-8")
+    target = src / "stageExport.cpp"
+    if not target.exists() or target.read_text(encoding="utf-8") != template:
+        with open(target, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(template)
+        say("wrote bindings src/stageExport.cpp from the exporter template", "ok")
+
+    cmake = cmake_path.read_text(encoding="utf-8", errors="replace")
+    if "src/stageExport.cpp" not in cmake:
+        anchor = "    src/stageApi.cpp\n"
+        if cmake.count(anchor) != 1:
+            raise SystemExit(
+                "bindings CMake source-list anchor matched %d times, expected 1: "
+                "the webview pin has moved. Refusing to patch blindly."
+                % cmake.count(anchor))
+        cmake = cmake.replace(anchor, "    src/stageExport.cpp\n" + anchor, 1)
+        cmake_path.write_text(cmake, encoding="utf-8")
+        say("added src/stageExport.cpp to the bindings sources", "ok")
+
+    text = bindings_path.read_text(encoding="utf-8", errors="replace")
+    if '"ExportStage"' in text:
+        say("bindings.cpp already registers ExportStage", "ok")
+        return
+    decl_anchor = "using namespace usdwebview;\n"
+    reg_anchor = ('    emscripten::function("ExtractGaussianSplats", '
+                  "&ExtractGaussianSplats);\n")
+    for label, anchor in (("namespace", decl_anchor), ("registration", reg_anchor)):
+        if text.count(anchor) != 1:
+            raise SystemExit(
+                "bindings.cpp %s anchor matched %d times, expected 1: the webview "
+                "pin has moved. Refusing to patch blindly." % (label, text.count(anchor)))
+    decl = ("namespace usdwebview {\n"
+            "emscripten::val ExportStage(emscripten::val spec);\n"
+            "}\n\n")
+    text = text.replace(decl_anchor, decl + decl_anchor, 1)
+    text = text.replace(
+        reg_anchor,
+        reg_anchor + '    emscripten::function("ExportStage", &ExportStage);\n', 1)
+    bindings_path.write_text(text, encoding="utf-8")
+    say("registered ExportStage in bindings.cpp", "ok")
+
+
 def _configure_bindings_link(source_root):
     """Keep the wasm bindings link static and expose its final optimization."""
     path = source_root / "native" / "usd-webview-bindings" / "CMakeLists.txt"
@@ -600,6 +654,7 @@ def build_bindings(ctx):
     _preserve_material_texcoords(SUBMODULES["webview"])
     _emit_material_displacement_terminal(SUBMODULES["webview"])
     _emit_time_sampled_scene_transforms(SUBMODULES["webview"])
+    _add_stage_exporter(SUBMODULES["webview"])
     _configure_bindings_link(SUBMODULES["webview"])
     src = SUBMODULES["webview"] / "native" / "usd-webview-bindings"
     bld = ctx.build / "bindings"

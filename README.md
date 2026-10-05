@@ -28,6 +28,7 @@ submodules must not be committed with patches inside them.
 | `emit-scene-transforms.cpp.in` | `stageApi.cpp` (`ExtractTransformsAtTime`) | only mesh transforms were emitted; camera and light transforms are now included |
 | `emit-material-displacement-terminal.cpp.in` | `materials.cpp` | only a hard-coded `surfaceshader` terminal was emitted and the shader lookup picked by traversal order rather than the authored connection; displacement is now typed and resolved correctly |
 | `configure-bindings-link.cmake.in` | `CMakeLists.txt` | pins OpenSubdiv to its static archive and exposes the bindings link optimization level as a cache variable |
+| `stage-export.cpp.in` | new `src/stageExport.cpp`, plus `CMakeLists.txt` and `bindings.cpp` | adds `ExportStage`, which writes a USD stage (usda/usdc/usdz) from Playground meshes, cameras, lights and MaterialX materials, either referencing the `.mtlx` files or flattened into native UsdShade networks |
 | WASM platform guard | `pxr/imaging/hgi/hgi.cpp` | adds a WASM branch to the platform Hgi dispatch, without which the file does not compile under Emscripten |
 | geomprop streaming (`expand-float-primvar.cpp.in` + `emit-geomprops.cpp.in`) | `unifiedDriver.cpp` | lets `geompropvalue` MaterialX nodes read any scalar or vector primvar, not only `st` and `normals` |
 
