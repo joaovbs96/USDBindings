@@ -52,6 +52,56 @@ export function findWasmImportProblems(buf) {
   return problems;
 }
 
+// The single linear memory's limits, defined or imported; memory64 is flag 0x04.
+export function readMemoryLimits(buf) {
+  let off = 8;
+  function u32() {
+    let result = 0, shift = 0, byte;
+    do { byte = buf[off++]; result += (byte & 0x7f) * 2 ** shift; shift += 7; } while (byte & 0x80);
+    return result;
+  }
+  function skipName() { const len = u32(); off += len; }
+  function limits() {
+    const flags = buf[off++];
+    const min = u32();
+    const max = flags & 1 ? u32() : null;
+    return { min, max, memory64: Boolean(flags & 4), shared: Boolean(flags & 2) };
+  }
+  while (off < buf.length) {
+    const id = buf[off++];
+    const end = u32() + off;
+    if (id === 5 && u32() > 0) return limits();
+    if (id === 2) {
+      const count = u32();
+      for (let i = 0; i < count; i++) {
+        skipName(); skipName();
+        const kind = buf[off++];
+        if (kind === 0x02) return limits();
+        if (kind === 0x00) u32();
+        else if (kind === 0x01) { off += 1; const flags = buf[off++]; u32(); if (flags & 1) u32(); }
+        else if (kind === 0x03) off += 2;
+        else if (kind === 0x04) { off += 1; u32(); }
+      }
+    }
+    off = end;
+  }
+  return null;
+}
+
+// wasm32 with growth up to the full 4 GiB (65536 pages), never memory64.
+export function findMemoryProblems(buf, glue) {
+  const problems = [];
+  const mem = readMemoryLimits(buf);
+  if (!mem) return ['no linear memory found'];
+  if (mem.memory64) problems.push('memory64 linear memory: this build must stay wasm32');
+  if (mem.max !== 65536) problems.push(`maximum memory is ${mem.max} pages, expected 65536 (4 GiB)`);
+  if (mem.max !== null && mem.min >= mem.max) problems.push('memory cannot grow (min equals max)');
+  if (glue !== undefined && !/growMemory|emscripten_resize_heap/.test(glue)) {
+    problems.push('JS glue has no memory growth path (ALLOW_MEMORY_GROWTH off?)');
+  }
+  return problems;
+}
+
 export function findGlueProblems(glue) {
   const problems = [];
   // Only a non-empty dynamicLibraries array means the glue actually loads a
@@ -73,14 +123,17 @@ function main() {
   if (!dir) { console.error('usage: check-wasm-imports.mjs <out dir>'); process.exit(2); }
   const buf = fs.readFileSync(path.join(dir, 'usdWebViewBindingsModule.wasm'));
   const glue = fs.readFileSync(path.join(dir, 'usdWebViewBindingsModule.js'), 'utf8');
-  const problems = [...findWasmImportProblems(buf), ...findGlueProblems(glue)];
+  const problems = [
+    ...findWasmImportProblems(buf), ...findGlueProblems(glue), ...findMemoryProblems(buf, glue),
+  ];
 
   if (problems.length) {
     console.error('wasm import check failed:');
     for (const p of problems) console.error(`  - ${p}`);
     process.exit(1);
   }
-  console.log('wasm import check passed: static link, env/wasi_snapshot_preview1 only');
+  console.log('wasm import check passed: static link, env/wasi_snapshot_preview1 only, '
+    + 'wasm32 memory growable to 4 GiB');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

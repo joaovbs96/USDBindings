@@ -1,0 +1,129 @@
+// Prefer the .mtlx arc whose layer really contributes this material prim. A
+// parent Scope often aggregates one reference per material file, and taking
+// its first reference gave every material the first file.
+std::string
+_MaterialXLayerKey(const std::string& identifier)
+{
+    std::string layerPath = SdfLayer::SplitIdentifier(identifier).first;
+    if (layerPath.empty()) {
+        layerPath = identifier;
+    }
+    return TfNormPath(layerPath);
+}
+
+bool
+_IsMaterialXLayerIdentifier(const std::string& identifier)
+{
+    std::string path = _MaterialXLayerKey(identifier);
+    if (ArIsPackageRelativePath(path)) {
+        path = ArSplitPackageRelativePathInner(path).second;
+    }
+    return _IsMaterialXAssetPath(path);
+}
+
+bool
+_MaterialXArcDefinesPrim(
+    const std::string& anchoredAssetPath,
+    const SdfPath& arcTarget,
+    const SdfPath& relativePath,
+    const std::vector<SdfLayerHandle>& contributingLayers)
+{
+    const std::string key = _MaterialXLayerKey(anchoredAssetPath);
+    for (const SdfLayerHandle& layer : contributingLayers) {
+        if (_MaterialXLayerKey(layer->GetIdentifier()) == key ||
+            (!layer->GetRealPath().empty() && TfNormPath(layer->GetRealPath()) == key)) {
+            return true;
+        }
+    }
+    // Not in the prim stack (e.g. inactive or unloaded): ask the already open
+    // layer whether it has a spec where the arc maps this prim (usdMtlx names
+    // materials /MaterialX/Materials/<name>). Never opens a new layer.
+    const SdfLayerHandle layer = SdfLayer::Find(anchoredAssetPath);
+    if (!layer) {
+        return false;
+    }
+    SdfPath target = arcTarget;
+    if (target.IsEmpty()) {
+        const TfToken defaultPrim = layer->GetDefaultPrim();
+        if (defaultPrim.IsEmpty()) {
+            return false;
+        }
+        target = SdfPath::AbsoluteRootPath().AppendChild(defaultPrim);
+    }
+    if (relativePath != SdfPath::ReflexiveRelativePath()) {
+        target = target.AppendPath(relativePath);
+    }
+    return static_cast<bool>(layer->GetPrimAtPath(target));
+}
+
+bool
+_GetMaterialXReferenceForMaterialPrim(
+    const UsdPrim& materialPrim,
+    SdfAssetPath* sourceAsset)
+{
+    if (!materialPrim || !sourceAsset) {
+        return false;
+    }
+
+    std::vector<SdfLayerHandle> mtlxLayers;
+    for (const SdfPrimSpecHandle& primSpec : materialPrim.GetPrimStack()) {
+        const SdfLayerHandle layer = primSpec ? primSpec->GetLayer() : SdfLayerHandle();
+        if (layer && _IsMaterialXLayerIdentifier(layer->GetIdentifier()) &&
+            std::find(mtlxLayers.begin(), mtlxLayers.end(), layer) == mtlxLayers.end()) {
+            mtlxLayers.push_back(layer);
+        }
+    }
+
+    // Pass 0 takes only an arc that defines this prim, nearest prim first.
+    // Pass 1 keeps the old first-.mtlx-arc behaviour as a last resort.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (UsdPrim prim = materialPrim; prim; prim = prim.GetParent()) {
+            const SdfPath relativePath =
+                materialPrim.GetPath().MakeRelativePath(prim.GetPath());
+            for (const SdfPrimSpecHandle& primSpec : prim.GetPrimStack()) {
+                if (!primSpec) {
+                    continue;
+                }
+                std::vector<std::pair<std::string, SdfPath>> arcs;
+                for (const SdfReference& reference :
+                     primSpec->GetReferenceList().GetAppliedItems()) {
+                    arcs.emplace_back(reference.GetAssetPath(), reference.GetPrimPath());
+                }
+                for (const SdfPayload& payload :
+                     primSpec->GetPayloadList().GetAppliedItems()) {
+                    arcs.emplace_back(payload.GetAssetPath(), payload.GetPrimPath());
+                }
+                for (const auto& arc : arcs) {
+                    const std::string& assetPath = arc.first;
+                    if (!_IsMaterialXAssetPath(assetPath)) {
+                        continue;
+                    }
+                    std::string resolvedAssetPath = assetPath;
+                    if (SdfLayerHandle layer = primSpec->GetLayer()) {
+                        const std::string anchoredAssetPath =
+                            layer->ComputeAbsolutePath(assetPath);
+                        if (!anchoredAssetPath.empty()) {
+                            resolvedAssetPath = anchoredAssetPath;
+                        }
+                    }
+                    if (pass == 0 && !_MaterialXArcDefinesPrim(
+                            resolvedAssetPath, arc.second, relativePath, mtlxLayers)) {
+                        continue;
+                    }
+                    *sourceAsset = SdfAssetPath(assetPath, resolvedAssetPath);
+                    return true;
+                }
+            }
+        }
+        if (pass == 0 && !mtlxLayers.empty()) {
+            // Composed from a .mtlx layer through some other arc (a sublayer or
+            // a nested reference): that layer is still the authoritative source.
+            const std::string layerPath =
+                _MaterialXLayerKey(mtlxLayers.front()->GetIdentifier());
+            *sourceAsset = SdfAssetPath(layerPath, layerPath);
+            return true;
+        }
+    }
+
+    return false;
+}

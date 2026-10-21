@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<materialx version="1.39">
+  <standard_surface name="SR_body" type="surfaceshader">
+    <input name="base_color" type="color3" value="0.1, 0.2, 0.8" />
+  </standard_surface>
+  <surfacematerial name="MAT_body" type="material">
+    <input name="surfaceshader" type="surfaceshader" nodename="SR_body" />
+  </surfacematerial>
+</materialx>

@@ -323,7 +323,7 @@ def _add_geomprop_streams(source_root):
 
     helper_anchor = ("    template <typename VecType>\n"
                      "    bool _ExpandFlattenedFaceVaryingPrimvarToCorners(")
-    uv_anchor = ('            entry.set("uvs", _Float32View(_drawBuffers.back()));\n'
+    uv_anchor = ('            entry.set("uvs", _Float32Array(uvs));\n'
                  "        }\n")
     for label, anchor in (("scalar helper", helper_anchor), ("geomprop loop", uv_anchor)):
         if text.count(anchor) != 1:
@@ -488,6 +488,30 @@ def _emit_material_displacement_terminal(source_root):
     path.write_text(text, encoding="utf-8")
     say("patched materials.cpp to emit authored MaterialX displacement terminals", "ok")
 
+def _prefer_material_own_mtlx_reference(source_root):
+    """Resolve a material's .mtlx source from the arc that defines the prim."""
+    path = source_root / "native" / "usd-webview-bindings" / "src" / "materials.cpp"
+    if not path.exists():
+        raise SystemExit("expected %s: is the webview submodule checked out?" % path)
+    text = path.read_text(encoding="utf-8", errors="replace")
+    marker = "Prefer the .mtlx arc whose layer really contributes this material prim"
+    if marker in text:
+        say("materials.cpp already prefers the material's own .mtlx arc", "ok")
+        return
+    start_anchor = "bool\n_GetMaterialXReferenceForMaterialPrim(\n"
+    end_anchor = "\nstd::string\n_XmlEscape("
+    start = text.find(start_anchor)
+    end = text.find(end_anchor, start)
+    if (text.count(start_anchor) != 1 or end < 0
+            or "GetPrimStack()" not in text[start:end]):
+        raise SystemExit(
+            "materials.cpp MaterialX reference lookup anchors moved. "
+            "Refusing to patch blindly.")
+    replacement = (PATCHES / "material-mtlx-reference-lookup.cpp.in").read_text(
+        encoding="utf-8")
+    path.write_text(text[:start] + replacement + text[end:], encoding="utf-8")
+    say("patched materials.cpp to prefer each material's own .mtlx arc", "ok")
+
 def _emit_time_sampled_scene_transforms(source_root):
     """Include evaluated Camera and LightAPI transforms in the generic stream."""
     src = source_root / "native" / "usd-webview-bindings" / "src"
@@ -582,7 +606,8 @@ def _add_stage_exporter(source_root):
 
 
 def _configure_bindings_link(source_root):
-    """Keep the wasm bindings link static and expose its final optimization."""
+    """Keep the wasm bindings link static, expose its final optimization, and
+    raise the wasm32 memory ceiling to 4 GiB (never MEMORY64)."""
     path = source_root / "native" / "usd-webview-bindings" / "CMakeLists.txt"
     if not path.exists():
         raise SystemExit("expected %s: is the webview submodule checked out?" % path)
@@ -604,11 +629,17 @@ def _configure_bindings_link(source_root):
     if text.count(tbb_block) != 1 or text.count(optimization) != 1:
         raise SystemExit(
             "bindings CMake link anchors moved. Refusing to patch blindly.")
+    if "MEMORY64" in text:
+        raise SystemExit(
+            "bindings CMake mentions MEMORY64: this build is wasm32 only. "
+            "Refusing to patch blindly.")
     policy = (PATCHES / "configure-bindings-link.cmake.in").read_text(
         encoding="utf-8")
     text = text.replace(tbb_block, tbb_block + "\n" + policy, 1)
     text = text.replace(
-        optimization, "    ${USD_WEBVIEW_LINK_OPTIMIZATION}\n", 1)
+        optimization,
+        "    ${USD_WEBVIEW_LINK_OPTIMIZATION}\n"
+        '    "SHELL:-sMAXIMUM_MEMORY=${USD_WEBVIEW_MAXIMUM_MEMORY}"\n', 1)
     path.write_text(text, encoding="utf-8")
     say("patched bindings CMake for static OpenSubdiv and configurable link optimization", "ok")
 
@@ -653,6 +684,7 @@ def build_bindings(ctx):
     _evaluate_material_values_at_stage_start(SUBMODULES["webview"])
     _preserve_material_texcoords(SUBMODULES["webview"])
     _emit_material_displacement_terminal(SUBMODULES["webview"])
+    _prefer_material_own_mtlx_reference(SUBMODULES["webview"])
     _emit_time_sampled_scene_transforms(SUBMODULES["webview"])
     _add_stage_exporter(SUBMODULES["webview"])
     _configure_bindings_link(SUBMODULES["webview"])

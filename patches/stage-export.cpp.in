@@ -18,6 +18,14 @@
 #include "pxr/usd/usdLux/shapingAPI.h"
 #include "pxr/usd/usdLux/sphereLight.h"
 #include "pxr/usd/usdUtils/usdzPackage.h"
+#include "pxr/usd/usd/schemaRegistry.h"
+#include "pxr/base/gf/quatd.h"
+#include "pxr/base/gf/quatf.h"
+#include "pxr/base/gf/vec2d.h"
+#include "pxr/base/gf/vec2i.h"
+#include "pxr/base/gf/vec3i.h"
+#include "pxr/base/gf/vec4d.h"
+#include "pxr/base/gf/vec4i.h"
 
 #include <cstdio>
 #include <fstream>
@@ -704,6 +712,227 @@ _RelativizeAssetPaths(
     }
 }
 
+template <typename V>
+bool
+_VecValue(const std::vector<double>& n, VtValue* out)
+{
+    if (n.size() != V::dimension) {
+        return false;
+    }
+    V v;
+    for (size_t i = 0; i < V::dimension; ++i) {
+        v[i] = static_cast<typename V::ScalarType>(n[i]);
+    }
+    *out = VtValue(v);
+    return true;
+}
+
+// Converts a JS value to the C++ type behind an Sdf value type name. Array
+// and half types are not supported; the caller warns and skips them.
+bool
+_ExtraValue(const emscripten::val& v, const SdfValueTypeName& type,
+            const std::string& workDir, VtValue* out, std::string* assetFile)
+{
+    if (type.IsArray()) {
+        return false;
+    }
+    const std::type_info& t = type.GetType().GetTypeid();
+    const bool isString = _IsType(v, "string");
+    const bool isNumber = _IsType(v, "number") && std::isfinite(v.as<double>());
+    if (t == typeid(SdfAssetPath) && isString) {
+        std::string p = v.as<std::string>();
+        const std::string prefix = workDir + "/";
+        // Anchor to the layer ("./"), as flattened textures are, so a bare
+        // name is never treated as a search path.
+        if (TfStringStartsWith(p, prefix)) {
+            p = "./" + p.substr(prefix.size());
+        } else if (TfIsRelativePath(p) && !TfStringStartsWith(p, "./") &&
+                   !TfStringStartsWith(p, "../")) {
+            p = "./" + p;
+        }
+        *assetFile = TfIsRelativePath(p) ? TfNormPath(workDir + "/" + p) : TfNormPath(p);
+        *out = VtValue(SdfAssetPath(p));
+        return !p.empty();
+    }
+    if (t == typeid(TfToken) && isString) {
+        *out = VtValue(TfToken(v.as<std::string>()));
+        return true;
+    }
+    if (t == typeid(std::string) && isString) {
+        *out = VtValue(v.as<std::string>());
+        return true;
+    }
+    if (t == typeid(bool) && (_IsType(v, "boolean") || isNumber)) {
+        *out = VtValue(_IsType(v, "boolean") ? v.as<bool>() : v.as<double>() != 0.0);
+        return true;
+    }
+    if (isNumber) {
+        const double d = v.as<double>();
+        if (t == typeid(float)) { *out = VtValue(static_cast<float>(d)); return true; }
+        if (t == typeid(double)) { *out = VtValue(d); return true; }
+        if (t == typeid(int)) { *out = VtValue(static_cast<int>(d)); return true; }
+        if (t == typeid(unsigned int)) { *out = VtValue(static_cast<unsigned int>(d)); return true; }
+        if (t == typeid(int64_t)) { *out = VtValue(static_cast<int64_t>(d)); return true; }
+        if (t == typeid(uint64_t)) { *out = VtValue(static_cast<uint64_t>(d)); return true; }
+        if (t == typeid(unsigned char)) { *out = VtValue(static_cast<unsigned char>(d)); return true; }
+        return false;
+    }
+    if (!_IsArrayLike(v)) {
+        return false;
+    }
+    const std::vector<double> n = _Numbers<double>(v);
+    for (double d : n) {
+        if (!std::isfinite(d)) {
+            return false;
+        }
+    }
+    if (t == typeid(GfVec2f)) return _VecValue<GfVec2f>(n, out);
+    if (t == typeid(GfVec3f)) return _VecValue<GfVec3f>(n, out);
+    if (t == typeid(GfVec4f)) return _VecValue<GfVec4f>(n, out);
+    if (t == typeid(GfVec2d)) return _VecValue<GfVec2d>(n, out);
+    if (t == typeid(GfVec3d)) return _VecValue<GfVec3d>(n, out);
+    if (t == typeid(GfVec4d)) return _VecValue<GfVec4d>(n, out);
+    if (t == typeid(GfVec2i)) return _VecValue<GfVec2i>(n, out);
+    if (t == typeid(GfVec3i)) return _VecValue<GfVec3i>(n, out);
+    if (t == typeid(GfVec4i)) return _VecValue<GfVec4i>(n, out);
+    // Quaternions use USD's text order: real part first.
+    if (t == typeid(GfQuatf) && n.size() == 4) {
+        *out = VtValue(GfQuatf(static_cast<float>(n[0]),
+                               GfVec3f(static_cast<float>(n[1]), static_cast<float>(n[2]),
+                                       static_cast<float>(n[3]))));
+        return true;
+    }
+    if (t == typeid(GfQuatd) && n.size() == 4) {
+        *out = VtValue(GfQuatd(n[0], GfVec3d(n[1], n[2], n[3])));
+        return true;
+    }
+    if (t == typeid(GfMatrix4d) && n.size() == 16) {
+        GfMatrix4d m;
+        m.Set(n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7],
+              n[8], n[9], n[10], n[11], n[12], n[13], n[14], n[15]);
+        *out = VtValue(m);
+        return true;
+    }
+    return false;
+}
+
+// One generic prim (a dome or area light, ...): a concrete schema type, an
+// optional matrix, typed attributes. Bad input warns and skips, never aborts.
+void
+_WriteExtraPrim(const UsdStageRefPtr& stage, const std::string& workDir,
+                const emscripten::val& e, std::vector<std::string>* warnings)
+{
+    const std::string pathText = _String(e, "path", "");
+    const std::string typeName = _String(e, "typeName", "");
+    const std::string where = "extraPrims '" + pathText + "'";
+    _Status local;
+    SdfPath path;
+    if (!_PrimPath(pathText, "extraPrims path", &path, &local)) {
+        warnings->push_back(local.error + ", skipped");
+        return;
+    }
+    if (stage->GetPrimAtPath(path)) {
+        warnings->push_back(where + ": prim already exists, skipped");
+        return;
+    }
+    if (typeName.empty() || !TfIsValidIdentifier(typeName) ||
+        !UsdSchemaRegistry::GetInstance().FindConcretePrimDefinition(TfToken(typeName))) {
+        warnings->push_back(where + ": unknown prim type '" + typeName + "', skipped");
+        return;
+    }
+    GfMatrix4d matrix;
+    const char* matrixKey = _Has(e, "matrix") ? "matrix"
+        : (_Has(e, "transform") ? "transform" : nullptr);
+    if (matrixKey) {
+        const std::vector<double> m = _Numbers<double>(e[matrixKey]);
+        if (m.size() != 16) {
+            warnings->push_back(where + ": matrix must have 16 numbers, skipped");
+            return;
+        }
+        matrix.Set(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
+                   m[8], m[9], m[10], m[11], m[12], m[13], m[14], m[15]);
+    }
+    if (!_EnsureAncestors(stage, path, false, &local)) {
+        warnings->push_back(where + ": " + local.error + ", skipped");
+        return;
+    }
+    const UsdPrim prim = stage->DefinePrim(path, TfToken(typeName));
+    if (!prim) {
+        warnings->push_back(where + ": could not define the prim, skipped");
+        return;
+    }
+    if (matrixKey) {
+        UsdGeomXformable xformable(prim);
+        if (xformable) {
+            xformable.MakeMatrixXform().Set(matrix);
+        } else {
+            warnings->push_back(where + ": " + typeName + " is not xformable, matrix ignored");
+        }
+    }
+
+    std::set<std::string> assetFiles;
+    const emscripten::val attrs = e["attributes"];
+    for (size_t i = 0, n = _Length(attrs); i < n; ++i) {
+        const emscripten::val a = attrs[i];
+        const std::string name = _String(a, "name", "");
+        const std::string sdfType = _String(a, "sdfType", "");
+        const std::string at = where + " attribute '" + name + "'";
+        if (!SdfPath::IsValidNamespacedIdentifier(name)) {
+            warnings->push_back(at + ": invalid name, skipped");
+            continue;
+        }
+        SdfValueTypeName type = SdfSchema::GetInstance().FindType(sdfType);
+        if (!type) {
+            warnings->push_back(at + ": unknown sdfType '" + sdfType + "', skipped");
+            continue;
+        }
+        bool custom = true;
+        if (const UsdAttribute builtin = prim.GetAttribute(TfToken(name))) {
+            // A schema attribute keeps its declared type (and role).
+            if (builtin.GetTypeName().GetType() != type.GetType()) {
+                warnings->push_back(at + ": sdfType '" + sdfType + "' does not match the schema type '" +
+                                    builtin.GetTypeName().GetAsToken().GetString() + "', skipped");
+                continue;
+            }
+            type = builtin.GetTypeName();
+            custom = false;
+        }
+        VtValue value;
+        std::string assetFile;
+        if (!_Has(a, "value") || !_ExtraValue(a["value"], type, workDir, &value, &assetFile)) {
+            warnings->push_back(at + ": value does not fit sdfType '" + sdfType + "', skipped");
+            continue;
+        }
+        if (!assetFile.empty()) {
+            if (!TfIsFile(assetFile)) {
+                warnings->push_back(at + ": asset " + assetFile +
+                                    " does not exist in workDir and will not be packaged");
+            }
+            assetFiles.insert(assetFile);
+        }
+        const UsdAttribute attr = prim.CreateAttribute(TfToken(name), type, custom);
+        if (!attr || !attr.Set(value)) {
+            warnings->push_back(at + ": could not be set, skipped");
+        }
+    }
+    // Packaging follows asset-valued attributes, exactly like texture inputs,
+    // so a listed asset must also be one of those attribute values.
+    const emscripten::val assets = e["assets"];
+    for (size_t i = 0, n = _Length(assets); i < n; ++i) {
+        if (!_IsType(assets[i], "string")) {
+            continue;
+        }
+        const std::string p = assets[i].as<std::string>();
+        const std::string file = TfIsRelativePath(p) ? TfNormPath(workDir + "/" + p) : TfNormPath(p);
+        if (!TfIsFile(file)) {
+            warnings->push_back(where + ": asset " + p + " does not exist in workDir");
+        } else if (!assetFiles.count(file)) {
+            warnings->push_back(where + ": asset " + p +
+                                " is not the value of any asset attribute and will not be packaged");
+        }
+    }
+}
+
 struct _CreatedFiles
 {
     std::vector<std::string> paths;
@@ -814,6 +1043,10 @@ _ExportStageImpl(
         if (!_WriteLight(stage, lights[i], warnings, st)) {
             return false;
         }
+    }
+    const emscripten::val extraPrims = spec["extraPrims"];
+    for (size_t i = 0, n = _Length(extraPrims); i < n; ++i) {
+        _WriteExtraPrim(stage, workDir, extraPrims[i], warnings);
     }
     for (const PcpErrorBasePtr& err : stage->GetCompositionErrors()) {
         warnings->push_back("composition: " + err->ToString());

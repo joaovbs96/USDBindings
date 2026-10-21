@@ -55,8 +55,8 @@
             gp.set("name", name);
             gp.set("itemSize", itemSize);
             gp.set("interpolation", pv.GetInterpolation().GetString());
-            _drawBuffers.push_back(std::move(data));
-            gp.set("data", _Float32View(_drawBuffers.back()));
+            // A JS-owned copy: heap growth later in the draw would detach a view.
+            gp.set("data", _Float32Array(data));
             geomprops.set(geompropCount++, gp);
         }
         if (geompropCount > 0) {

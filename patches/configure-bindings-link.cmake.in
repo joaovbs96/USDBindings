@@ -1,6 +1,14 @@
 set(USD_WEBVIEW_LINK_OPTIMIZATION "-O2" CACHE STRING
     "Emscripten optimization used only for the final bindings link")
 
+# wasm32 only: 4 GiB is the whole 32-bit address space (Emscripten's default is
+# 2 GiB). MEMORY64 is deliberately never passed, so the build stays wasm32.
+set(USD_WEBVIEW_MAXIMUM_MEMORY "4294967296" CACHE STRING
+    "Emscripten MAXIMUM_MEMORY in bytes for the wasm32 bindings link")
+if(USD_WEBVIEW_MAXIMUM_MEMORY GREATER 4294967296)
+    message(FATAL_ERROR "wasm32 cannot address more than 4294967296 bytes")
+endif()
+
 # A reused SDK prefix can retain shared OpenSubdiv targets beside the static
 # archive. A wasm main module must link the static archive or Emscripten turns
 # on dynamic linking and generates a runtime dependency on libosdCPU.so.

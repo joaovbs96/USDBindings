@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { findWasmImportProblems, findGlueProblems } from '../scripts/check-wasm-imports.mjs';
+import { findWasmImportProblems, findGlueProblems, findMemoryProblems, readMemoryLimits } from '../scripts/check-wasm-imports.mjs';
 
 function uleb128(n) {
   const bytes = [];
@@ -117,4 +117,40 @@ test('glue with a non-empty dynamicLibraries array is flagged', () => {
   const glue = "var Module = { dynamicLibraries: ['side.wasm'] };";
   const problems = findGlueProblems(glue);
   assert.ok(problems.some((p) => p.includes('dynamicLibraries')));
+});
+
+function memorySection(flags, min, max) {
+  const limits = [Buffer.from([flags]), uleb128(min)];
+  if (flags & 1) limits.push(uleb128(max));
+  return section(5, Buffer.concat([uleb128(1), ...limits]));
+}
+
+const growGlue = 'var growMemory = (size) => {};';
+
+test('a growable wasm32 memory capped at 4 GiB passes', () => {
+  const buf = wasmModule([typeSection(), memorySection(0x01, 256, 65536)]);
+  assert.deepEqual(readMemoryLimits(buf), { min: 256, max: 65536, memory64: false, shared: false });
+  assert.deepEqual(findMemoryProblems(buf, growGlue), []);
+});
+
+test('the old 2 GiB ceiling is flagged', () => {
+  const buf = wasmModule([typeSection(), memorySection(0x01, 256, 32768)]);
+  assert.ok(findMemoryProblems(buf, growGlue).some((p) => p.includes('expected 65536')));
+});
+
+test('a memory64 memory is flagged', () => {
+  const buf = wasmModule([typeSection(), memorySection(0x05, 256, 65536)]);
+  assert.ok(findMemoryProblems(buf, growGlue).some((p) => p.includes('memory64')));
+});
+
+test('an imported memory is read from the import section', () => {
+  const entry = Buffer.concat([wasmName('env'), wasmName('memory'), Buffer.from([0x02, 0x01]),
+    uleb128(256), uleb128(65536)]);
+  const buf = wasmModule([typeSection(), importSection([entry])]);
+  assert.equal(readMemoryLimits(buf).max, 65536);
+});
+
+test('glue without a growth path is flagged', () => {
+  const buf = wasmModule([typeSection(), memorySection(0x01, 256, 65536)]);
+  assert.ok(findMemoryProblems(buf, 'var x = 1;').some((p) => p.includes('ALLOW_MEMORY_GROWTH')));
 });
