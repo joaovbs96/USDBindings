@@ -583,26 +583,28 @@ def _add_stage_exporter(source_root):
         say("added src/stageExport.cpp to the bindings sources", "ok")
 
     text = bindings_path.read_text(encoding="utf-8", errors="replace")
-    if '"ExportStage"' in text:
-        say("bindings.cpp already registers ExportStage", "ok")
-        return
     decl_anchor = "using namespace usdwebview;\n"
     reg_anchor = ('    emscripten::function("ExtractGaussianSplats", '
                   "&ExtractGaussianSplats);\n")
-    for label, anchor in (("namespace", decl_anchor), ("registration", reg_anchor)):
-        if text.count(anchor) != 1:
-            raise SystemExit(
-                "bindings.cpp %s anchor matched %d times, expected 1: the webview "
-                "pin has moved. Refusing to patch blindly." % (label, text.count(anchor)))
-    decl = ("namespace usdwebview {\n"
-            "emscripten::val ExportStage(emscripten::val spec);\n"
-            "}\n\n")
-    text = text.replace(decl_anchor, decl + decl_anchor, 1)
-    text = text.replace(
-        reg_anchor,
-        reg_anchor + '    emscripten::function("ExportStage", &ExportStage);\n', 1)
+    # GetBindingsCapabilities lets JS feature-detect our patches cheaply.
+    exports = (("ExportStage", "emscripten::val ExportStage(emscripten::val spec);"),
+               ("GetBindingsCapabilities", "emscripten::val GetBindingsCapabilities();"))
+    for name, signature in exports:
+        if '"%s"' % name in text:
+            say("bindings.cpp already registers %s" % name, "ok")
+            continue
+        for label, anchor in (("namespace", decl_anchor), ("registration", reg_anchor)):
+            if text.count(anchor) != 1:
+                raise SystemExit(
+                    "bindings.cpp %s anchor matched %d times, expected 1: the webview "
+                    "pin has moved. Refusing to patch blindly." % (label, text.count(anchor)))
+        decl = "namespace usdwebview {\n%s\n}\n\n" % signature
+        text = text.replace(decl_anchor, decl + decl_anchor, 1)
+        text = text.replace(
+            reg_anchor,
+            reg_anchor + '    emscripten::function("%s", &%s);\n' % (name, name), 1)
+        say("registered %s in bindings.cpp" % name, "ok")
     bindings_path.write_text(text, encoding="utf-8")
-    say("registered ExportStage in bindings.cpp", "ok")
 
 
 def _configure_bindings_link(source_root):

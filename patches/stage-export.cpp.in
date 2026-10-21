@@ -27,9 +27,12 @@
 #include "pxr/base/gf/vec4d.h"
 #include "pxr/base/gf/vec4i.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <limits>
+#include <type_traits>
 
 namespace usdwebview {
 
@@ -160,10 +163,44 @@ _Numbers(const emscripten::val& v)
     return emscripten::convertJSArrayToNumberVector<T>(v);
 }
 
+// Checked before any Sdf parsing: the path parser signals bad input by
+// throwing, and a throw aborts this runtime (e.g. "/Root/env-map").
+bool
+_IsPlainAbsolutePrimPath(const std::string& text)
+{
+    if (text.size() < 2 || text[0] != '/' || text.back() == '/') {
+        return false;
+    }
+    for (const std::string& part : TfStringSplit(text.substr(1), "/")) {
+        if (!TfIsValidIdentifier(part)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Namespaced property name such as "inputs:texture:file", same rationale.
+bool
+_IsPlainNamespacedName(const std::string& name)
+{
+    if (name.empty() || name.back() == ':') {
+        return false;
+    }
+    for (const std::string& part : TfStringSplit(name, ":")) {
+        if (!TfIsValidIdentifier(part)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool
 _PrimPath(const std::string& text, const std::string& what, SdfPath* out, _Status* st)
 {
-    if (!SdfPath::IsValidPathString(text)) {
+    if (text.empty() || text[0] != '/') {
+        return st->Fail(what + " must be an absolute prim path: '" + text + "'");
+    }
+    if (!_IsPlainAbsolutePrimPath(text) || !SdfPath::IsValidPathString(text)) {
         return st->Fail(what + " is not a valid prim path: '" + text + "'");
     }
     const SdfPath path(text);
@@ -712,6 +749,32 @@ _RelativizeAssetPaths(
     }
 }
 
+// Integer targets must hold d: an out of range float-to-int cast is undefined.
+template <typename T>
+bool
+_Fits(double d)
+{
+    if (!std::is_integral<T>::value) {
+        return true;
+    }
+    const double lo = std::max(static_cast<double>(std::numeric_limits<T>::lowest()),
+                               -9007199254740992.0);
+    const double hi = std::min(static_cast<double>(std::numeric_limits<T>::max()),
+                               9007199254740992.0);
+    return d >= lo && d <= hi;
+}
+
+template <typename T>
+bool
+_ScalarValue(double d, VtValue* out)
+{
+    if (!_Fits<T>(d)) {
+        return false;
+    }
+    *out = VtValue(static_cast<T>(d));
+    return true;
+}
+
 template <typename V>
 bool
 _VecValue(const std::vector<double>& n, VtValue* out)
@@ -721,6 +784,9 @@ _VecValue(const std::vector<double>& n, VtValue* out)
     }
     V v;
     for (size_t i = 0; i < V::dimension; ++i) {
+        if (!_Fits<typename V::ScalarType>(n[i])) {
+            return false;
+        }
         v[i] = static_cast<typename V::ScalarType>(n[i]);
     }
     *out = VtValue(v);
@@ -741,6 +807,12 @@ _ExtraValue(const emscripten::val& v, const SdfValueTypeName& type,
     const bool isNumber = _IsType(v, "number") && std::isfinite(v.as<double>());
     if (t == typeid(SdfAssetPath) && isString) {
         std::string p = v.as<std::string>();
+        // SdfAssetPath raises a coding error on control characters.
+        for (const char ch : p) {
+            if (static_cast<unsigned char>(ch) < 0x20 || ch == 0x7f) {
+                return false;
+            }
+        }
         const std::string prefix = workDir + "/";
         // Anchor to the layer ("./"), as flattened textures are, so a bare
         // name is never treated as a search path.
@@ -768,13 +840,13 @@ _ExtraValue(const emscripten::val& v, const SdfValueTypeName& type,
     }
     if (isNumber) {
         const double d = v.as<double>();
-        if (t == typeid(float)) { *out = VtValue(static_cast<float>(d)); return true; }
-        if (t == typeid(double)) { *out = VtValue(d); return true; }
-        if (t == typeid(int)) { *out = VtValue(static_cast<int>(d)); return true; }
-        if (t == typeid(unsigned int)) { *out = VtValue(static_cast<unsigned int>(d)); return true; }
-        if (t == typeid(int64_t)) { *out = VtValue(static_cast<int64_t>(d)); return true; }
-        if (t == typeid(uint64_t)) { *out = VtValue(static_cast<uint64_t>(d)); return true; }
-        if (t == typeid(unsigned char)) { *out = VtValue(static_cast<unsigned char>(d)); return true; }
+        if (t == typeid(float)) return _ScalarValue<float>(d, out);
+        if (t == typeid(double)) return _ScalarValue<double>(d, out);
+        if (t == typeid(int)) return _ScalarValue<int>(d, out);
+        if (t == typeid(unsigned int)) return _ScalarValue<unsigned int>(d, out);
+        if (t == typeid(int64_t)) return _ScalarValue<int64_t>(d, out);
+        if (t == typeid(uint64_t)) return _ScalarValue<uint64_t>(d, out);
+        if (t == typeid(unsigned char)) return _ScalarValue<unsigned char>(d, out);
         return false;
     }
     if (!_IsArrayLike(v)) {
@@ -845,8 +917,9 @@ _WriteExtraPrim(const UsdStageRefPtr& stage, const std::string& workDir,
         : (_Has(e, "transform") ? "transform" : nullptr);
     if (matrixKey) {
         const std::vector<double> m = _Numbers<double>(e[matrixKey]);
-        if (m.size() != 16) {
-            warnings->push_back(where + ": matrix must have 16 numbers, skipped");
+        if (m.size() != 16 ||
+            !std::all_of(m.begin(), m.end(), [](double d) { return std::isfinite(d); })) {
+            warnings->push_back(where + ": matrix must have 16 finite numbers, skipped");
             return;
         }
         matrix.Set(m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7],
@@ -877,13 +950,17 @@ _WriteExtraPrim(const UsdStageRefPtr& stage, const std::string& workDir,
         const std::string name = _String(a, "name", "");
         const std::string sdfType = _String(a, "sdfType", "");
         const std::string at = where + " attribute '" + name + "'";
-        if (!SdfPath::IsValidNamespacedIdentifier(name)) {
+        if (!_IsPlainNamespacedName(name) || !SdfPath::IsValidNamespacedIdentifier(name)) {
             warnings->push_back(at + ": invalid name, skipped");
             continue;
         }
         SdfValueTypeName type = SdfSchema::GetInstance().FindType(sdfType);
         if (!type) {
             warnings->push_back(at + ": unknown sdfType '" + sdfType + "', skipped");
+            continue;
+        }
+        if (prim.GetRelationship(TfToken(name))) {
+            warnings->push_back(at + ": the schema declares it as a relationship, skipped");
             continue;
         }
         bool custom = true;
@@ -1099,6 +1176,23 @@ _ExportStageImpl(
 }
 
 } // namespace
+
+// Declared here, not via <emscripten/heap.h>: its stdbool.h defines _Bool as
+// a macro and breaks the _Bool helper above.
+extern "C" size_t emscripten_get_heap_max(void);
+
+// Feature flags for this build's patches, so JS can detect them without
+// probing (e.g. sending a deliberately bad extra prim).
+emscripten::val
+GetBindingsCapabilities()
+{
+    emscripten::val caps = emscripten::val::object();
+    caps.set("exportStage", 1);
+    caps.set("extraPrims", 1);
+    caps.set("materialXScopeLookup", 1);
+    caps.set("maxMemoryBytes", static_cast<double>(emscripten_get_heap_max()));
+    return caps;
+}
 
 emscripten::val
 ExportStage(emscripten::val spec)

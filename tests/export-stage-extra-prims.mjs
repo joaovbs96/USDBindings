@@ -50,11 +50,19 @@ const spec = (rootLayer, materialMode, pkg) => ({
         { name: 'playground:note', sdfType: 'string', value: 'custom attribute' },
         { name: 'inputs:exposure', sdfType: 'float7', value: 1 },
         { name: 'inputs:normalize', sdfType: 'float', value: 1 },
+        { name: 'inputs:bad-name', sdfType: 'float', value: 1 },
+        { name: 'inputs:', sdfType: 'float', value: 1 },
+        { name: 'light:filters', sdfType: 'float', value: 1 },
+        { name: 'playground:count', sdfType: 'int', value: 1e30 },
       ],
       assets: ['env.hdr', 'missing.hdr'],
     },
     { path: '/Root/Nope', typeName: 'NotARealPrimType', attributes: [] },
     { path: 'relative/path', typeName: 'RectLight' },
+    // Hyphenated names used to abort the runtime inside the Sdf path parser.
+    { path: '/Root/Lights/env-map', typeName: 'DomeLight' },
+    { path: '/Root/Lights/Bad Name', typeName: 'RectLight' },
+    { path: '/Root/Lights/Short', typeName: 'RectLight', matrix: [1, 0, 0] },
   ],
 });
 
@@ -67,6 +75,12 @@ const near = (a, b, msg) => {
 const summary = {};
 try {
   Module.InitializeRuntime();
+  const caps = Module.GetBindingsCapabilities();
+  assert.equal(caps.extraPrims, 1);
+  assert.equal(caps.materialXScopeLookup, 1);
+  assert.equal(caps.exportStage, 1);
+  assert.ok(caps.maxMemoryBytes > 2 ** 31, `maxMemoryBytes ${caps.maxMemoryBytes} exceeds 2 GiB`);
+  summary.capabilities = { ...caps };
   Module.FS_createPath('/', 'export-dome', true, true);
   Module.FS_createDataFile('/export-dome', 'env.hdr', hdr, true, true, true);
 
@@ -86,6 +100,13 @@ try {
     assert.ok(has('must be an absolute prim path'), 'relative path warns');
     assert.ok(has('missing.hdr does not exist'), 'missing listed asset warns');
     assert.ok(!has('env.hdr is not the value'), 'env.hdr is an asset attribute value');
+    assert.ok(has("'/Root/Lights/env-map'"), 'hyphenated path warns instead of aborting');
+    assert.ok(has("'/Root/Lights/Bad Name'"), 'path with a space warns');
+    assert.ok(has('matrix must have 16 finite numbers'), 'short matrix warns');
+    assert.ok(has("'inputs:bad-name': invalid name"), 'hyphenated attribute name warns');
+    assert.ok(has("'inputs:': invalid name"), 'empty namespace part warns');
+    assert.ok(has('declares it as a relationship'), 'relationship name warns');
+    assert.ok(has("'playground:count': value does not fit"), 'out of range int warns');
 
     const file = result.files[0];
     const bytes = new Uint8Array(file.bytes);

@@ -92,7 +92,11 @@ An `-O0` bindings link turns on Emscripten `ASSERTIONS`, and its web/worker glue
 - `material-displacement-terminal-inline` covers the displacement terminal
   following the authored connection instead of traversal order.
 - `material-mtlx-scope-references` covers a Scope that references two `.mtlx` files (one material each): every material resolves to the file that defines it, and a material with its own targeted reference keeps it.
-- `export-stage-extra-prims` covers `ExportStage` `extraPrims`: a DomeLight with `inputs:texture:file`, `inputs:texture:format`, `inputs:intensity`, a color, a custom attribute and a rotation matrix round-trips through usda (reference mode), usdc and usdz (networks mode); the usdz reopens with no texture beside it; unknown prim types, unknown `sdfType`s, schema type mismatches, relative paths and missing assets only warn.
+- `export-stage-extra-prims` covers `ExportStage` `extraPrims`: a DomeLight with `inputs:texture:file`, `inputs:texture:format`, `inputs:intensity`, a color, a custom attribute and a rotation matrix round-trips through usda (reference mode), usdc and usdz (networks mode); the usdz reopens with no texture beside it; unknown prim types, unknown `sdfType`s, schema type mismatches, relative, hyphenated or spaced paths, invalid attribute names, short matrices, relationship names, out of range integers and missing assets only warn; it also checks `GetBindingsCapabilities()`.
+
+## Capabilities
+
+`Module.GetBindingsCapabilities()` returns `{ exportStage: 1, extraPrims: 1, materialXScopeLookup: 1, maxMemoryBytes: <number> }` so JS can feature-detect this build's patches without probing. A module without the function predates them (`typeof Module.GetBindingsCapabilities !== 'function'`). `maxMemoryBytes` is Emscripten's runtime heap ceiling (4294901760 for the 4 GiB build). Flags are only ever added, each as the number 1.
 
 ## Memory
 
@@ -122,7 +126,8 @@ extraPrims: [{
 - `sdfType` is any Sdf value type name (`float`, `double`, `int`, `bool`, `token`, `string`, `asset`, `color3f`, `float3`, `vector3f`, `quatf`, `matrix4d`, ...); array and half types are not supported. Scalars take a number (or a boolean for `bool`), tuples an array of numbers, quaternions `[real, i, j, k]`.
 - An attribute the schema already declares keeps the schema's type; a different C++ type is a warning. Other names are authored as custom attributes.
 - `asset` values are paths relative to `workDir` (or absolute paths inside it). They are authored layer-relative (`./...`), so they are written, flattened and packaged exactly like texture paths: kept relative in usda/usdc, and copied into the usdz.
-- Bad input never aborts the export: an invalid path, an existing prim, an unknown or non-concrete `typeName`, an unknown `sdfType`, a value that does not fit, a missing asset, or a listed asset that is no attribute's value each add a warning and skip that prim or attribute.
+- Prim paths (here and in `meshes`, `materials`, `cameras`, `lights`) and attribute names are checked as plain ASCII identifiers (`[A-Za-z_][A-Za-z0-9_]*` per `/` or `:` part) before USD parses them, because the Sdf path parser reports bad input by throwing and a throw aborts the module. A name such as `env-map` is therefore rejected, not escaped.
+- Bad input never aborts the export: an invalid path or attribute name, an existing prim, a matrix that is not 16 finite numbers, an unknown or non-concrete `typeName`, an unknown `sdfType`, a schema relationship name, a value that does not fit (including out of range integers and asset paths with control characters), a missing asset, or a listed asset that is no attribute's value each add a warning and skip that prim or attribute.
 
 ## Using the artifact in MaterialX Playground
 
