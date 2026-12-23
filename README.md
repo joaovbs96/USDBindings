@@ -67,8 +67,8 @@ Releases are built by CI (`.github/workflows/build.yml`) from a pushed tag
 above both pass. The GitHub Release for that tag carries
 `usdWebViewBindings.js`, `usdWebViewBindingsModule.js`,
 `usdWebViewBindingsModule.wasm`, a `SHA256SUMS` file with their hashes, and a
-`LICENSES.txt` bundling this repository's licence and notice with OpenUSD's,
-MaterialX's, and usd-wg-webview's. MaterialX Playground's `scripts/vendor.mjs`
+`LICENSES.txt` with the notices of everything linked into the module, written
+by `scripts/collect_licenses.py`. MaterialX Playground's `scripts/vendor.mjs`
 pins a specific release by its asset URL and the matching `SHA256SUMS` hash,
 the same way it pins every other third-party download.
 
@@ -144,5 +144,7 @@ This repository's own files are licensed under the Apache License 2.0 (see
 `LICENSE` and `NOTICE`). OpenUSD keeps its `LICENSE.txt` (Apache 2.0 with
 Pixar's modified trademark section), MaterialX is Apache 2.0, and
 usd-wg-webview is BSD 3-Clause. Patched upstream files and the templates
-that modify them stay under the upstream licence. A distribution of the
-built artifact carries all three licence texts.
+that modify them stay under the upstream licence. The built artifact also
+links oneTBB (Apache 2.0), OpenSubdiv (Apache 2.0 with Pixar's modified
+trademark section) and the Emscripten runtime libraries. A distribution of it
+carries all of these licence texts.

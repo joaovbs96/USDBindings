@@ -226,6 +226,14 @@ jobs:
       - name: Check wasm is statically linked
         run: node scripts/check-wasm-imports.mjs "$HOME/usdwasm/out"
 
+      # Needs emsdk for the runtime notices, so it runs here and travels with
+      # the module in the artifact.
+      - name: Collect licences
+        run: |
+          python3 scripts/collect_licenses.py \
+            --emscripten "$HOME/emsdk/upstream/emscripten" \
+            --out "$HOME/usdwasm/out/LICENSES.txt"
+
       # build_usd.py puts its download and build trees INSIDE the install prefix,
       # which is most of its size and is never needed again once the phase marker
       # says the SDK is done. Runner-only, nothing outside ~/usdwasm is touched.
@@ -364,23 +372,7 @@ jobs:
           cp dist/usdWebViewBindingsModule.wasm release/
           cp external/usd-wg-webview/public/usd-webview-bindings/usdWebViewBindings.js release/
 
-          {
-            echo "Third-party licences for the USDBindings release ${GITHUB_REF#refs/tags/}"
-            echo
-            echo "== USDBindings (this repository) =="
-            cat LICENSE
-            echo
-            cat NOTICE
-            echo
-            echo "== OpenUSD (external/openusd) =="
-            cat external/openusd/LICENSE.txt
-            echo
-            echo "== MaterialX (external/materialx) =="
-            cat external/materialx/LICENSE
-            echo
-            echo "== usd-wg-webview (external/usd-wg-webview) =="
-            cat external/usd-wg-webview/LICENSE
-          } > release/LICENSES.txt
+          cp dist/LICENSES.txt release/
 
           ( cd release && sha256sum usdWebViewBindings.js usdWebViewBindingsModule.js usdWebViewBindingsModule.wasm > SHA256SUMS )
           cat release/SHA256SUMS
