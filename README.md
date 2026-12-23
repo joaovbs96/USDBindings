@@ -31,6 +31,7 @@ submodules must not be committed with patches inside them.
 | `configure-bindings-link.cmake.in` | `CMakeLists.txt` | pins OpenSubdiv to its static archive, exposes the bindings link optimization level as a cache variable, and raises the wasm32 memory ceiling to 4 GiB (`-sMAXIMUM_MEMORY=4294967296`, `USD_WEBVIEW_MAXIMUM_MEMORY`) |
 | `stage-export.cpp.in` | new `src/stageExport.cpp`, plus `CMakeLists.txt` and `bindings.cpp` | adds `ExportStage`, which writes a USD stage (usda/usdc/usdz) from Playground meshes, cameras, lights, generic extra prims (`extraPrims`, e.g. a DomeLight) and MaterialX materials, either referencing the `.mtlx` files or flattened into native UsdShade networks |
 | WASM platform guard | `pxr/imaging/hgi/hgi.cpp` | adds a WASM branch to the platform Hgi dispatch, without which the file does not compile under Emscripten |
+| path pool regions | `pxr/usd/sdf/path.h`, `pathNode.cpp` | reserves the `SdfPath` node pools in small regions on WASM, where a reservation is real memory, so the default regions grow the heap far beyond what a stage needs |
 | geomprop streaming (`expand-float-primvar.cpp.in` + `emit-geomprops.cpp.in`) | `unifiedDriver.cpp` | lets `geompropvalue` MaterialX nodes read any scalar or vector primvar, not only `st` and `normals` |
 
 ## Build
@@ -73,7 +74,7 @@ the same way it pins every other third-party download.
 
 ## Tests
 
-Seven fixtures live in `tests/`, one `.mjs` runner each, most paired with one `.usda` stage. `tests/check-wasm-imports.test.mjs` unit-tests the static checks. Run one against a build's output directory:
+Eight fixtures live in `tests/`, one `.mjs` runner each, most paired with one `.usda` stage. `tests/check-wasm-imports.test.mjs` unit-tests the static checks. Run one against a build's output directory:
 
 ```
 node tests/material-interface-inline.mjs <out dir>
@@ -92,6 +93,7 @@ An `-O0` bindings link turns on Emscripten `ASSERTIONS`, and its web/worker glue
 - `material-displacement-terminal-inline` covers the displacement terminal
   following the authored connection instead of traversal order.
 - `material-mtlx-scope-references` covers a Scope that references two `.mtlx` files (one material each): every material resolves to the file that defines it, and a material with its own targeted reference keeps it.
+- `path-pool-memory` covers the heap size after a small stage, and a stage with enough paths to need several pool regions.
 - `export-stage-extra-prims` covers `ExportStage` `extraPrims`: a DomeLight with `inputs:texture:file`, `inputs:texture:format`, `inputs:intensity`, a color, a custom attribute and a rotation matrix round-trips through usda (reference mode), usdc and usdz (networks mode); the usdz reopens with no texture beside it; unknown prim types, unknown `sdfType`s, schema type mismatches, relative, hyphenated or spaced paths, invalid attribute names, short matrices, relationship names, out of range integers and missing assets only warn; it also checks `GetBindingsCapabilities()`.
 
 ## Capabilities
