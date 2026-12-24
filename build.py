@@ -45,7 +45,7 @@ PHASES = ("materialx", "usd", "bindings")
 # key. Editing the bindings phase must not invalidate a cached SDK, and editing
 # the SDK phase must not silently reuse one built with different flags.
 SDK_KEY_FUNCS = ("_neutralize_x11_dependency", "_teach_hgi_about_wasm",
-                 "build_materialx", "build_usd")
+                 "_shrink_path_pool_regions", "build_materialx", "build_usd")
 UPSTREAM_WASM_BYTES = 19733084  # what usd-wg-webview ships, for comparison
 IS_WINDOWS = platform.system() == "Windows"
 
@@ -253,11 +253,45 @@ def _teach_hgi_about_wasm(source_root):
     say("patched hgi.cpp to accept ARCH_OS_WASM_VM as a platform", "ok")
 
 
+def _shrink_path_pool_regions(source_root):
+    """SdfPath reserves its node pools in regions of 2^(32 - regionBits) items.
+    Emscripten backs a reservation with real memory, so the default 8 bits grow
+    the heap far too much. 13 bits keep the same total capacity."""
+    sdf = source_root / "pxr" / "usd" / "sdf"
+    header = sdf / "path.h"
+    source = sdf / "pathNode.cpp"
+    literal = "/*regionBits=*/8"
+    anchor = "using Sdf_PathPrimPartPool = Sdf_Pool<"
+    constant = """#ifdef ARCH_OS_WASM_VM
+static constexpr unsigned Sdf_PathPoolRegionBits = 13;
+#else
+static constexpr unsigned Sdf_PathPoolRegionBits = 8;
+#endif
+
+"""
+    for path in (header, source):
+        if not path.exists():
+            raise SystemExit("expected %s: is the OpenUSD submodule checked out?" % path)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if "Sdf_PathPoolRegionBits" in text:
+            say("%s already sizes its pool regions for wasm" % path.name, "ok")
+            continue
+        if text.count(literal) != 2 or (path == header and text.count(anchor) != 1):
+            raise SystemExit("%s does not declare its path pools as expected, so the "
+                             "OpenUSD pin has moved. Refusing to patch blindly." % path.name)
+        text = text.replace(literal, "Sdf_PathPoolRegionBits")
+        if path == header:
+            text = text.replace(anchor, constant + anchor)
+        path.write_text(text, encoding="utf-8")
+        say("patched %s to reserve path pools in small regions" % path.name, "ok")
+
+
 def build_usd(ctx, with_materialx):
     if done(ctx, "usd"):
         say("usd: already done, skipping", "ok")
         return
     _teach_hgi_about_wasm(SUBMODULES["openusd"])
+    _shrink_path_pool_regions(SUBMODULES["openusd"])
     script = SUBMODULES["openusd"] / "build_scripts" / "build_usd.py"
     # --imaging, NOT --usd-imaging: build_usd.py hard-rejects the literal string
     # "--usd-imaging" in sys.argv on wasm targets. --imaging escapes that guard

@@ -26,6 +26,21 @@ components:
    Licence: BSD 3-Clause
    (see external/usd-wg-webview/LICENSE)
 
-A distribution of the built WebAssembly artifact bundles code from all
-three components and must carry all three licence texts alongside this
-NOTICE.
+4. oneTBB
+   Downloaded and built by OpenUSD's build script
+   Licence: Apache License 2.0
+   (https://github.com/oneapi-src/oneTBB)
+
+5. OpenSubdiv
+   Downloaded and built by OpenUSD's build script
+   Licence: Apache License 2.0, with Pixar's modified trademark section
+   (https://github.com/PixarAnimationStudios/OpenSubdiv)
+
+6. Emscripten runtime libraries (musl, compiler-rt, libc++, libc++abi,
+   libunwind)
+   Path: the emsdk installation used for the build
+   Licences: MIT, and Apache License 2.0 with LLVM Exceptions
+
+A distribution of the built WebAssembly artifact bundles code from all of
+these components and must carry their licence texts alongside this NOTICE.
+scripts/collect_licenses.py gathers them.
