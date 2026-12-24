@@ -18,7 +18,7 @@ on:
       emsdk_version:
         description: "emsdk version to install and activate"
         type: string
-        default: "latest"
+        default: "6.0.13"
       sdk_cache_bust:
         description: "Rebuild the SDK from scratch and replace the cached one"
         type: boolean
@@ -39,7 +39,7 @@ jobs:
       # is read through these instead, which fall back to the same defaults
       # declared on workflow_dispatch above.
       SKIP_MATERIALX: ${{ inputs.skip_materialx || false }}
-      EMSDK_VERSION: ${{ inputs.emsdk_version || 'latest' }}
+      EMSDK_VERSION: ${{ inputs.emsdk_version || '6.0.13' }}
       SDK_CACHE_BUST: ${{ inputs.sdk_cache_bust || false }}
 
     steps:

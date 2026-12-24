@@ -36,7 +36,7 @@ submodules must not be committed with patches inside them.
 
 ## Build
 
-Prerequisites: emsdk 6.0.8, CMake 3.31.4, Python 3.11, and on Windows Visual
+Prerequisites: emsdk 6.0.13, CMake 3.31.4, Python 3.11, and on Windows Visual
 Studio with Ninja on PATH. An OpenUSD SDK root is passed with `--root`.
 
 ```
