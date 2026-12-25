@@ -2,6 +2,7 @@
 """Write LICENSES.txt: the notices of everything linked into the wasm module."""
 import argparse
 import re
+import time
 import urllib.request
 from pathlib import Path
 
@@ -33,9 +34,18 @@ def pinned_license_url(build_usd, constant):
     return "https://raw.githubusercontent.com/%s/%s/LICENSE.txt" % found.groups()
 
 
-def fetch(url):
-    with urllib.request.urlopen(url, timeout=60) as reply:
-        return reply.read().decode("utf-8")
+def fetch(url, waits=(5, 15, 45, 90)):
+    """Download a text, trying again after an overloaded server or a lost connection."""
+    for wait in (*waits, None):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as reply:
+                return reply.read().decode("utf-8")
+        except OSError as error:  # URLError, HTTPError and timeouts
+            code = getattr(error, "code", None)
+            if wait is None or (code is not None and code != 429 and code < 500):
+                raise
+            print("%s: %s, trying again in %d s" % (url, error, wait), flush=True)
+            time.sleep(wait)
 
 
 def main():
