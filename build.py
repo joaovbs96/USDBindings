@@ -715,6 +715,9 @@ def build_bindings(ctx):
     if done(ctx, "bindings"):
         say("bindings: already done, skipping", "ok")
         return
+    # The bindings compile against these headers: a cached SDK skips build_usd,
+    # which patches them, and the two halves then no longer match.
+    _shrink_path_pool_regions(SUBMODULES["openusd"])
     _add_geomprop_streams(SUBMODULES["webview"])
     _resolve_material_interface_values(SUBMODULES["webview"])
     _evaluate_material_values_at_stage_start(SUBMODULES["webview"])
